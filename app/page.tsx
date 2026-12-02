@@ -16,6 +16,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useDropzone, type DropEvent } from 'react-dropzone';
 import ReactMarkdown from 'react-markdown';
+import ChatHistory from './components/ChatHistory';
 import DocumentTree from './components/DocumentTree';
 import PasswordGate from './components/PasswordGate';
 import SetupDiagnostics from './components/SetupDiagnostics';
@@ -32,6 +33,13 @@ import type {
 } from './types';
 import { DEFAULT_SETTINGS } from './types';
 import { summarizeUploads } from '@/lib/upload-summary';
+import {
+  CHATS_KEY,
+  parseChats,
+  removeChat,
+  upsertChat,
+  type SavedChat,
+} from '@/lib/chat-history';
 import {
   DESELECTED_KEY,
   deselectedOf,
@@ -148,6 +156,9 @@ export default function Home() {
   // once (processFiles), where the state it closes over can be out of date.
   const documentsRef = useRef<Document[]>([]);
   const foldersRef = useRef<string[]>([]);
+  // Saved conversations (this browser only) and which one is open; null is a new chat.
+  const [chats, setChats] = useState<SavedChat[]>([]);
+  const [currentChatId, setCurrentChatId] = useState<string | null>(null);
   const treeWorkRef = useRef<string | null>(null);
 
   const tokenStats = useMemo(() => {
@@ -213,6 +224,7 @@ export default function Home() {
     setSettings(loadSettings());
     foldersRef.current = readStoredList(FOLDERS_KEY);
     setFolders(foldersRef.current);
+    setChats(parseChats(localStorage.getItem(CHATS_KEY)));
   }, []);
 
   useEffect(() => {
@@ -249,6 +261,20 @@ export default function Home() {
     }
   }, [error]);
 
+  // Save a conversation to this browser's history; storage can be unavailable (private
+  // mode, quota), in which case the chat still works for this visit.
+  const saveChat = (id: string, msgs: Message[]) => {
+    setChats((prev) => {
+      const next = upsertChat(prev, id, msgs, Date.now());
+      try {
+        localStorage.setItem(CHATS_KEY, JSON.stringify(next));
+      } catch {
+        // Not saved; the list still updates for this visit.
+      }
+      return next;
+    });
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!input.trim() || isLoading) return;
@@ -258,8 +284,11 @@ export default function Home() {
     if (scope === null) return;
 
     const userMessage = input.trim();
+    const chatId = currentChatId ?? crypto.randomUUID();
+    const userTurn: Message = { role: 'user', content: userMessage };
     setInput('');
-    setMessages((prev) => [...prev, { role: 'user', content: userMessage }]);
+    setCurrentChatId(chatId);
+    setMessages((prev) => [...prev, userTurn]);
     setIsLoading(true);
     setError(null);
 
@@ -281,25 +310,23 @@ export default function Home() {
       }
 
       const data: ChatResponse = await res.json();
-      setMessages((prev) => [
-        ...prev,
-        {
-          role: 'assistant',
-          content: data.answer,
-          sources: data.sources,
-          weakMatches: data.weak_matches,
-        },
-      ]);
+      const reply: Message = {
+        role: 'assistant',
+        content: data.answer,
+        sources: data.sources,
+        weakMatches: data.weak_matches,
+      };
+      setMessages((prev) => [...prev, reply]);
+      saveChat(chatId, [...messages, userTurn, reply]);
     } catch (err) {
       const errorMessage = err instanceof Error ? err.message : 'An error occurred';
       setError(errorMessage);
-      setMessages((prev) => [
-        ...prev,
-        {
-          role: 'assistant',
-          content: 'Sorry, I encountered an error. Please try again.',
-        },
-      ]);
+      const reply: Message = {
+        role: 'assistant',
+        content: 'Sorry, I encountered an error. Please try again.',
+      };
+      setMessages((prev) => [...prev, reply]);
+      saveChat(chatId, [...messages, userTurn, reply]);
     } finally {
       setIsLoading(false);
     }
@@ -668,14 +695,34 @@ export default function Home() {
 
   const searchScope = scopeLabel(selectedDocIds, documents.map((d) => d.id), documentsLoaded);
 
+  // Conversations are saved after every answer, so starting a new one loses nothing.
   const handleNewChat = () => {
-    if (messages.length > 0 && !confirm('Start a new chat? Current conversation will be cleared.')) {
-      return;
-    }
+    setCurrentChatId(null);
     setMessages([]);
     setInput('');
     setError(null);
     setExpandedSources(new Set());
+  };
+
+  const openChat = (chat: SavedChat) => {
+    setCurrentChatId(chat.id);
+    setMessages(chat.messages);
+    setInput('');
+    setError(null);
+    setExpandedSources(new Set());
+  };
+
+  const deleteChat = (id: string) => {
+    setChats((prev) => {
+      const next = removeChat(prev, id);
+      try {
+        localStorage.setItem(CHATS_KEY, JSON.stringify(next));
+      } catch {
+        // Not saved; the list still updates for this visit.
+      }
+      return next;
+    });
+    if (id === currentChatId) handleNewChat();
   };
 
   const toggleSources = (messageIndex: number) => {
@@ -835,6 +882,14 @@ export default function Home() {
               onMove={moveDocuments}
               working={treeWork ?? (isUploading ? 'Uploading…' : null)}
               onWorkingChange={changeTreeWork}
+            />
+
+            <ChatHistory
+              chats={chats}
+              currentId={currentChatId}
+              onOpen={openChat}
+              onDelete={deleteChat}
+              disabled={isLoading}
             />
           </div>
 
